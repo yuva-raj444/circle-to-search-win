@@ -16,6 +16,9 @@ circle-lens.exe --upload litterbox            # Snipping Lens method (see below)
 
 **Start with Windows:** press Win+R, type `shell:startup`, and put a shortcut to the exe there. Add any options to the shortcut's Target field.
 
+>**Keyboard shortcut conflict:** If you have multiple keyboard languages enabled, Windows may use `Alt+Shift` to switch between them.  
+>Go to **Settings → Time & language → Typing → Advanced keyboard settings → Input language hot keys → Between input languages → Change Key Sequence** and choose **Not Assigned**.
+
 ## How the image reaches Google
 - **Default (direct):** Circle Lens writes a small page to `%TEMP%\circle-lens.html`. Your browser opens it, and the page POSTs the image straight to `lens.google.com/v3/upload`. Nothing waits on an upload first, and no third-party host is involved. This is an unofficial Google endpoint and could change.
 - **`--upload litterbox`:** This is what Snipping Lens does. It uploads to litterbox.catbox.moe (public, deleted after 1 hour), then opens `lens.google.com/uploadbyurl?url=…`. It's slower, and anyone with the link can see the image for that hour.
