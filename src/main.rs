@@ -1,15 +1,21 @@
 //! Circle Lens — "Circle to Search" for Windows, powered by Google Lens.
 //!
 //! Press the hotkey (default Alt+Shift+S) or left-click the tray icon:
-//! the screen freezes, you circle/scribble anything with the left OR right
-//! mouse button, and the circled area opens in Google Lens in your browser.
+//! the screen freezes, you circle anything with the left OR right mouse
+//! button, and the circled area opens in Google Lens in your browser.
 //!
 //! Options (pass as command-line arguments, e.g. in a Startup shortcut):
-//!   --hotkey ctrl+shift+space   change the shortcut (ctrl/alt/shift/win + A-Z, 0-9, F1-F12, space)
+//!   --hotkey ctrl+shift+space   change the shortcut (ctrl/alt/shift/win + A-Z, 0-9, F1-F24, space)
 //!   --upload litterbox          use Snipping Lens' method (public temp host + uploadbyurl)
 //!                               instead of the default direct upload to Google
+//!
+//! The overlay is drawn natively with Direct2D (see gfx.rs). Nothing graphical
+//! is loaded until the overlay opens, so the idle tray process stays tiny.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod gfx;
 
 #[cfg(not(windows))]
 fn main() {
@@ -27,15 +33,20 @@ mod win {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::Com::*;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     use windows_sys::Win32::UI::HiDpi::*;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
     use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    use crate::gfx::{self, Frame, Gfx, Pt};
 
     const HOTKEY_ID: i32 = 1;
     const WM_TRAY: u32 = WM_APP + 1;
@@ -43,9 +54,10 @@ mod win {
     const MENU_QUIT: usize = 2;
     const LENS_UPLOAD: &str = "https://lens.google.com/v3/upload";
     const LENS_BY_URL: &str = "https://lens.google.com/uploadbyurl?url=";
-
-    // Google colours as COLORREF (0x00BBGGRR)
-    const GOOGLE: [u32; 4] = [0x00F48542, 0x003543EA, 0x0005BCFB, 0x0053A834];
+    const FRAME_TIMER: usize = 1;
+    /// The glow fades over 0.18 s; hold a moment longer so you see it finish.
+    const GLOW_FADE: f32 = 0.18;
+    const HOLD_AFTER_RELEASE: f32 = 0.34;
 
     #[derive(Clone, Copy, PartialEq)]
     enum Upload {
@@ -60,21 +72,40 @@ mod win {
         upload: Upload,
     }
 
+    /// The frozen screen. One CPU copy (needed to crop the search image); the
+    /// GPU gets its own copy inside `Gfx`.
     struct Capture {
         x: i32,
         y: i32,
         w: i32,
         h: i32,
-        bgra: Vec<u8>,
-        bmp_normal: HBITMAP,
-        bmp_dim: HBITMAP,
+        bmp: HBITMAP,
+        bits: *mut u8,
+    }
+
+    impl Capture {
+        fn pixels(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize) }
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            unsafe {
+                DeleteObject(self.bmp);
+            }
+        }
     }
 
     struct Overlay {
+        gfx: Option<Gfx>, // first field: released before the screenshot memory
         hwnd: HWND,
         cap: Capture,
-        pts: Vec<POINT>,
+        raw: Vec<Pt>,
+        live: Vec<Pt>,
         drawing: bool,
+        released: Option<Instant>,
+        opened: Instant,
     }
 
     thread_local! {
@@ -109,13 +140,8 @@ mod win {
             }
             i += 1;
         }
-        let (mods, vk) = parse_hotkey(&hotkey).unwrap_or((MOD_ALT | MOD_SHIFT, 'S' as u32));
-        Config {
-            mods,
-            vk,
-            label: hotkey,
-            upload,
-        }
+        let (mods, vk) = parse_hotkey(&hotkey).unwrap_or((MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'S' as u32));
+        Config { mods, vk, label: hotkey, upload }
     }
 
     fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
@@ -149,10 +175,7 @@ mod win {
     pub fn run() {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            CoInitializeEx(
-                null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _,
-            );
+            CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _);
         }
         let cfg = parse_args();
         let (mods, vk, label) = (cfg.mods, cfg.vk, cfg.label.clone());
@@ -178,18 +201,8 @@ mod win {
 
             let title = wide("Circle Lens");
             let host = CreateWindowExW(
-                0,
-                host_class.as_ptr(),
-                title.as_ptr(),
-                0,
-                0,
-                0,
-                0,
-                0,
-                null_mut(),
-                null_mut(),
-                hinst,
-                null(),
+                0, host_class.as_ptr(), title.as_ptr(), 0,
+                0, 0, 0, 0, null_mut(), null_mut(), hinst, null(),
             );
 
             if RegisterHotKey(host, HOTKEY_ID, mods, vk) == 0 {
@@ -201,6 +214,7 @@ mod win {
             }
 
             add_tray_icon(host, &label);
+            trim_memory();
 
             let mut msg: MSG = zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -216,6 +230,14 @@ mod win {
         }
     }
 
+    /// Ask Windows to drop pages this process isn't using. Task Manager shows
+    /// the working set, so this brings it back down after the overlay closes.
+    fn trim_memory() {
+        unsafe {
+            K32EmptyWorkingSet(GetCurrentProcess());
+        }
+    }
+
     unsafe fn add_tray_icon(host: HWND, label: &str) {
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -224,10 +246,7 @@ mod win {
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-        let tip: Vec<u16> = format!("Circle Lens — {label}")
-            .encode_utf16()
-            .take(127)
-            .collect();
+        let tip: Vec<u16> = format!("Circle Lens \u{2014} {label}").encode_utf16().take(127).collect();
         nid.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(NIM_ADD, &nid);
     }
@@ -251,13 +270,7 @@ mod win {
                         GetCursorPos(&mut pt);
                         SetForegroundWindow(hwnd);
                         let cmd = TrackPopupMenu(
-                            menu,
-                            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                            pt.x,
-                            pt.y,
-                            0,
-                            hwnd,
-                            null(),
+                            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null(),
                         );
                         DestroyMenu(menu);
                         match cmd as usize {
@@ -289,314 +302,238 @@ mod win {
         (bmp, bits as *mut u8)
     }
 
-    unsafe fn capture_screen() -> Capture {
+    unsafe fn capture_screen() -> Option<Capture> {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        let len = (w * h * 4) as usize;
 
         let screen = GetDC(null_mut());
         let mem = CreateCompatibleDC(screen);
-
-        let (bmp_normal, bits) = make_dib(screen, w, h);
-        let old = SelectObject(mem, bmp_normal);
+        let (bmp, bits) = make_dib(screen, w, h);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(mem);
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        let old = SelectObject(mem, bmp);
         BitBlt(mem, 0, 0, w, h, screen, x, y, SRCCOPY | CAPTUREBLT);
         SelectObject(mem, old);
         GdiFlush();
-        let bgra = std::slice::from_raw_parts(bits, len).to_vec();
-
-        // Dimmed copy with a soft blue→pink wash (the "frozen" look).
-        let (bmp_dim, dbits) = make_dib(screen, w, h);
-        let dim = std::slice::from_raw_parts_mut(dbits, len);
-        for row in 0..h as usize {
-            let off = row * w as usize * 4;
-            for col in 0..w as usize {
-                let t = col as u32 * 255 / w.max(1) as u32; // 0..255 left→right
-                let tint = [255 - t / 3, 210, 170 + t / 3]; // B, G, R
-                let i = off + col * 4;
-                for c in 0..3 {
-                    dim[i + c] = ((bgra[i + c] as u32 * 150 + tint[c] * 60) / 255) as u8;
-                }
-                dim[i + 3] = 255;
-            }
-        }
-
         DeleteDC(mem);
         ReleaseDC(null_mut(), screen);
-        Capture {
-            x,
-            y,
-            w,
-            h,
-            bgra,
-            bmp_normal,
-            bmp_dim,
-        }
+        Some(Capture { x, y, w, h, bmp, bits })
     }
 
     // ---------------------------------------------------------------- overlay
 
     fn open_overlay() {
-        if OVERLAY.with(|o| o.borrow().is_some()) {
+        let busy = OVERLAY.with(|o| o.try_borrow().map(|b| b.is_some()).unwrap_or(true));
+        if busy {
             return;
         }
         unsafe {
-            let cap = capture_screen();
+            // Grab the screen first, before any graphics setup, so the frozen
+            // image is exactly what you saw when you pressed the hotkey.
+            let Some(cap) = capture_screen() else { return };
             let class = wide("CircleLensOverlay");
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                class.as_ptr(),
-                null(),
-                WS_POPUP,
-                cap.x,
-                cap.y,
-                cap.w,
-                cap.h,
-                null_mut(),
-                null_mut(),
-                GetModuleHandleW(null()),
-                null(),
+                class.as_ptr(), null(), WS_POPUP,
+                cap.x, cap.y, cap.w, cap.h,
+                null_mut(), null_mut(), GetModuleHandleW(null()), null(),
             );
+            if hwnd.is_null() {
+                return;
+            }
+            let scale = (GetDpiForWindow(hwnd).max(96) as f32) / 96.0;
+            let hint_cx = (-cap.x + GetSystemMetrics(SM_CXSCREEN) / 2) as f32;
+            let hint_top = (-cap.y) as f32 + 28.0 * scale;
+
+            let gfx = match Gfx::new(hwnd as *mut c_void, cap.w, cap.h, scale, cap.bits, hint_cx, hint_top) {
+                Ok(g) => g,
+                Err(e) => {
+                    DestroyWindow(hwnd);
+                    error_box(&format!("Could not start the graphics overlay:\n{e}"));
+                    return;
+                }
+            };
+
             OVERLAY.with(|o| {
                 *o.borrow_mut() = Some(Overlay {
+                    gfx: Some(gfx),
                     hwnd,
                     cap,
-                    pts: Vec::new(),
+                    raw: Vec::new(),
+                    live: Vec::new(),
                     drawing: false,
+                    released: None,
+                    opened: Instant::now(),
                 })
             });
+            tick(); // first frame before the window appears
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
+            SetTimer(hwnd, FRAME_TIMER, 8, None);
         }
     }
 
+    /// Closes the overlay and hands back what's needed to search.
     fn close_overlay() -> Option<Overlay> {
-        let ov = OVERLAY.with(|o| o.borrow_mut().take())?;
+        let mut ov = OVERLAY.with(|o| o.try_borrow_mut().ok().and_then(|mut b| b.take()))?;
         unsafe {
+            KillTimer(ov.hwnd, FRAME_TIMER);
+            ov.gfx = None; // release swap chain + GPU resources
             DestroyWindow(ov.hwnd);
-            DeleteObject(ov.cap.bmp_normal);
-            DeleteObject(ov.cap.bmp_dim);
         }
         Some(ov)
     }
 
-    fn bbox(pts: &[POINT], pad: i32, w: i32, h: i32) -> RECT {
-        let mut r = RECT {
-            left: i32::MAX,
-            top: i32::MAX,
-            right: i32::MIN,
-            bottom: i32::MIN,
-        };
+    fn finish(do_search: bool) {
+        if let Some(ov) = close_overlay() {
+            if do_search {
+                search(ov);
+            }
+            // else: dropped here, screenshot memory freed
+        }
+        trim_memory();
+    }
+
+    /// Renders one frame. Returns true when the overlay should now run the search.
+    fn tick() -> bool {
+        OVERLAY.with(|o| {
+            let Ok(mut b) = o.try_borrow_mut() else { return false };
+            let Some(ov) = b.as_mut() else { return false };
+            let Overlay { gfx, live, raw, drawing, released, opened, .. } = ov;
+            let t = opened.elapsed().as_secs_f32();
+            let (glow, done) = match released {
+                Some(r) => {
+                    let e = r.elapsed().as_secs_f32();
+                    ((1.0 - e / GLOW_FADE).max(0.0), e >= HOLD_AFTER_RELEASE)
+                }
+                None => (1.0, false),
+            };
+            if let Some(g) = gfx.as_mut() {
+                let frame = Frame { pts: live, glow, t, show_hint: raw.len() < 2 && !*drawing };
+                let _ = unsafe { g.render(&frame) };
+            }
+            done
+        })
+    }
+
+    fn bbox(pts: &[Pt], pad: f32, w: i32, h: i32) -> RECT {
+        let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for p in pts {
-            r.left = r.left.min(p.x);
-            r.top = r.top.min(p.y);
-            r.right = r.right.max(p.x);
-            r.bottom = r.bottom.max(p.y);
+            l = l.min(p.0);
+            t = t.min(p.1);
+            r = r.max(p.0);
+            b = b.max(p.1);
         }
         RECT {
-            left: (r.left - pad).max(0),
-            top: (r.top - pad).max(0),
-            right: (r.right + pad).min(w),
-            bottom: (r.bottom + pad).min(h),
+            left: ((l - pad).floor() as i32).max(0),
+            top: ((t - pad).floor() as i32).max(0),
+            right: ((r + pad).ceil() as i32).min(w),
+            bottom: ((b + pad).ceil() as i32).min(h),
         }
     }
 
-    fn lparam_point(lp: LPARAM) -> POINT {
-        POINT {
-            x: (lp & 0xFFFF) as i16 as i32,
-            y: ((lp >> 16) & 0xFFFF) as i16 as i32,
-        }
+    fn lparam_point(lp: LPARAM) -> Pt {
+        ((lp & 0xFFFF) as i16 as f32, ((lp >> 16) & 0xFFFF) as i16 as f32)
     }
 
-    unsafe extern "system" fn overlay_proc(
-        hwnd: HWND,
-        msg: u32,
-        wp: WPARAM,
-        lp: LPARAM,
-    ) -> LRESULT {
+    unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_ERASEBKGND => 1,
             WM_PAINT => {
-                paint(hwnd);
+                ValidateRect(hwnd, null());
+                0
+            }
+            WM_TIMER if wp == FRAME_TIMER => {
+                if tick() {
+                    finish(true);
+                }
                 0
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-                OVERLAY.with(|o| {
-                    if let Some(ov) = o.borrow_mut().as_mut() {
-                        ov.pts.clear();
-                        ov.pts.push(lparam_point(lp));
-                        ov.drawing = true;
-                    }
-                });
-                SetCapture(hwnd);
-                0
-            }
-            WM_MOUSEMOVE => {
-                let drawing = OVERLAY.with(|o| {
-                    let mut b = o.borrow_mut();
+                let started = OVERLAY.with(|o| {
+                    let Ok(mut b) = o.try_borrow_mut() else { return false };
                     match b.as_mut() {
-                        Some(ov) if ov.drawing => {
-                            ov.pts.push(lparam_point(lp));
+                        Some(ov) if ov.released.is_none() => {
+                            ov.raw.clear();
+                            ov.live.clear();
+                            ov.raw.push(lparam_point(lp));
+                            ov.drawing = true;
                             true
                         }
                         _ => false,
                     }
                 });
-                if drawing {
-                    InvalidateRect(hwnd, null(), 0);
+                if started {
+                    SetCapture(hwnd);
                 }
                 0
             }
-            WM_LBUTTONUP | WM_RBUTTONUP => {
-                let done = OVERLAY.with(|o| {
-                    let mut b = o.borrow_mut();
-                    let ov = b.as_mut()?;
-                    ov.drawing = false;
-                    let r = bbox(&ov.pts, 0, ov.cap.w, ov.cap.h);
-                    // Ignore taps / tiny strokes – keep the overlay open.
-                    Some(r.right - r.left > 12 && r.bottom - r.top > 12)
-                });
-                ReleaseCapture();
-                if done == Some(true) {
-                    if let Some(ov) = close_overlay() {
-                        search(ov);
+            WM_MOUSEMOVE => {
+                OVERLAY.with(|o| {
+                    let Ok(mut b) = o.try_borrow_mut() else { return };
+                    if let Some(ov) = b.as_mut() {
+                        if ov.drawing {
+                            let p = lparam_point(lp);
+                            let last = *ov.raw.last().unwrap();
+                            if (p.0 - last.0).hypot(p.1 - last.1) >= 2.2 {
+                                ov.raw.push(p);
+                                ov.live = gfx::live_points(&ov.raw);
+                            }
+                        }
                     }
-                } else {
-                    InvalidateRect(hwnd, null(), 0);
+                });
+                0
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP => {
+                let was_drawing = OVERLAY.with(|o| {
+                    let Ok(mut b) = o.try_borrow_mut() else { return false };
+                    let Some(ov) = b.as_mut() else { return false };
+                    if !ov.drawing {
+                        return false;
+                    }
+                    ov.drawing = false;
+                    let r = bbox(&ov.raw, 0.0, ov.cap.w, ov.cap.h);
+                    if ov.raw.len() >= 2 && r.right - r.left > 12 && r.bottom - r.top > 12 {
+                        ov.live = gfx::final_points(&ov.raw);
+                        ov.released = Some(Instant::now());
+                    } else {
+                        // A tap or tiny scribble: keep the overlay open.
+                        ov.raw.clear();
+                        ov.live.clear();
+                    }
+                    true
+                });
+                if was_drawing {
+                    ReleaseCapture();
                 }
                 0
             }
             WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-                close_overlay();
+                finish(false);
                 0
             }
             WM_KILLFOCUS => {
-                // Alt-Tab away / another window took over → cancel.
-                close_overlay();
+                // Alt-Tab away / another window took over -> cancel.
+                finish(false);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 
-    unsafe fn paint(hwnd: HWND) {
-        let mut ps: PAINTSTRUCT = zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        OVERLAY.with(|o| {
-            let b = o.borrow();
-            let Some(ov) = b.as_ref() else { return };
-            let (w, h) = (ov.cap.w, ov.cap.h);
-
-            // Double buffer to avoid flicker.
-            let back = CreateCompatibleDC(hdc);
-            let back_bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_back = SelectObject(back, back_bmp);
-            let src = CreateCompatibleDC(hdc);
-
-            let old_src = SelectObject(src, ov.cap.bmp_dim);
-            BitBlt(back, 0, 0, w, h, src, 0, 0, SRCCOPY);
-
-            if ov.pts.len() > 1 {
-                // Show the selected area at full brightness.
-                let r = bbox(&ov.pts, 8, w, h);
-                SelectObject(src, ov.cap.bmp_normal);
-                BitBlt(
-                    back,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    src,
-                    r.left,
-                    r.top,
-                    SRCCOPY,
-                );
-
-                // Glow pass, then Google-coloured stroke.
-                let glow = CreatePen(PS_SOLID, 16, 0x00FFFFFF);
-                let old_pen = SelectObject(back, glow);
-                draw_polyline(back, &ov.pts);
-                SelectObject(back, old_pen);
-                DeleteObject(glow);
-
-                for (seg, chunk) in ov.pts.windows(2).enumerate() {
-                    let pen = CreatePen(PS_SOLID, 7, GOOGLE[(seg / 12) % 4]);
-                    let old = SelectObject(back, pen);
-                    MoveToEx(back, chunk[0].x, chunk[0].y, null_mut());
-                    LineTo(back, chunk[1].x, chunk[1].y);
-                    SelectObject(back, old);
-                    DeleteObject(pen);
-                }
-            } else {
-                draw_hint(back, ov.cap.x, ov.cap.y);
-            }
-
-            BitBlt(hdc, 0, 0, w, h, back, 0, 0, SRCCOPY);
-
-            SelectObject(src, old_src);
-            DeleteDC(src);
-            SelectObject(back, old_back);
-            DeleteObject(back_bmp);
-            DeleteDC(back);
-        });
-        EndPaint(hwnd, &ps);
-    }
-
-    unsafe fn draw_polyline(hdc: HDC, pts: &[POINT]) {
-        Polyline(hdc, pts.as_ptr(), pts.len() as i32);
-    }
-
-    /// White pill with instructions, centred at the top of the primary monitor.
-    unsafe fn draw_hint(hdc: HDC, vx: i32, vy: i32) {
-        let cx = -vx + GetSystemMetrics(SM_CXSCREEN) / 2;
-        let top = -vy + 28;
-        let mut r = RECT {
-            left: cx - 260,
-            top,
-            right: cx + 260,
-            bottom: top + 52,
-        };
-
-        let brush = CreateSolidBrush(0x00FFFFFF);
-        let old_brush = SelectObject(hdc, brush);
-        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-        RoundRect(hdc, r.left, r.top, r.right, r.bottom, 52, 52);
-        SelectObject(hdc, old_pen);
-        SelectObject(hdc, old_brush);
-        DeleteObject(brush);
-
-        let mut lf: LOGFONTW = zeroed();
-        lf.lfHeight = -22;
-        lf.lfWeight = 500;
-        lf.lfQuality = CLEARTYPE_QUALITY as _;
-        let face = wide("Segoe UI");
-        lf.lfFaceName[..face.len()].copy_from_slice(&face);
-        let font = CreateFontIndirectW(&lf);
-        let old_font = SelectObject(hdc, font);
-        SetBkMode(hdc, TRANSPARENT as _);
-        SetTextColor(hdc, 0x00403C3C);
-        let text = wide("Circle anything to search  ·  Esc to cancel");
-        DrawTextW(
-            hdc,
-            text.as_ptr(),
-            -1,
-            &mut r,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(hdc, old_font);
-        DeleteObject(font);
-    }
-
     // ---------------------------------------------------------------- search
 
     fn search(ov: Overlay) {
-        let r = bbox(&ov.pts, 8, ov.cap.w, ov.cap.h);
+        let r = bbox(&ov.raw, 8.0, ov.cap.w, ov.cap.h);
         let png = crop_png(&ov.cap, r);
-        let upload = CONFIG
-            .with(|c| c.borrow().as_ref().map(|c| c.upload))
-            .unwrap_or(Upload::Direct);
+        drop(ov); // free the screenshot before any network work
+        let upload = CONFIG.with(|c| c.borrow().as_ref().map(|c| c.upload)).unwrap_or(Upload::Direct);
         match upload {
             Upload::Direct => match direct_upload_page(&png) {
                 Ok(path) => open(&path),
@@ -605,10 +542,7 @@ mod win {
             Upload::Litterbox => {
                 // Network call off the UI thread so the overlay closes instantly.
                 std::thread::spawn(move || unsafe {
-                    CoInitializeEx(
-                        null(),
-                        (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _,
-                    );
+                    CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _);
                     match litterbox_upload(&png) {
                         Ok(url) => open(&format!("{LENS_BY_URL}{}", url_encode(&url))),
                         Err(e) => error_box(&format!("Upload failed: {e}")),
@@ -619,13 +553,14 @@ mod win {
     }
 
     fn crop_png(cap: &Capture, r: RECT) -> Vec<u8> {
-        let (cw, ch) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        let px = cap.pixels();
+        let (cw, ch) = ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
         let mut rgba = Vec::with_capacity((cw * ch * 4) as usize);
-        for y in r.top..r.bottom {
+        for y in r.top..r.top + ch as i32 {
             let row = (y * cap.w) as usize * 4;
-            for x in r.left..r.right {
+            for x in r.left..r.left + cw as i32 {
                 let i = row + x as usize * 4;
-                rgba.extend_from_slice(&[cap.bgra[i + 2], cap.bgra[i + 1], cap.bgra[i], 255]);
+                rgba.extend_from_slice(&[px[i + 2], px[i + 1], px[i], 255]);
             }
         }
         let mut out = Vec::new();
@@ -687,24 +622,13 @@ document.getElementById("i").files=d.files;document.getElementById("f").submit()
         let mut last = String::new();
         for attempt in 0..3 {
             match ureq::post("https://litterbox.catbox.moe/resources/internals/api.php")
-                .set(
-                    "Content-Type",
-                    &format!("multipart/form-data; boundary={boundary}"),
-                )
+                .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
                 .timeout(std::time::Duration::from_secs(60))
                 .send_bytes(&body)
             {
                 Ok(resp) => {
-                    let url = resp
-                        .into_string()
-                        .map_err(|e| e.to_string())?
-                        .trim()
-                        .to_string();
-                    return if url.starts_with("https://") {
-                        Ok(url)
-                    } else {
-                        Err(url)
-                    };
+                    let url = resp.into_string().map_err(|e| e.to_string())?.trim().to_string();
+                    return if url.starts_with("https://") { Ok(url) } else { Err(url) };
                 }
                 Err(e) => last = e.to_string(),
             }
@@ -716,9 +640,7 @@ document.getElementById("i").files=d.files;document.getElementById("f").submit()
     fn url_encode(s: &str) -> String {
         s.bytes()
             .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    (b as char).to_string()
-                }
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
                 _ => format!("%{b:02X}"),
             })
             .collect()
@@ -728,14 +650,7 @@ document.getElementById("i").files=d.files;document.getElementById("f").submit()
         let verb = wide("open");
         let t = wide(target);
         unsafe {
-            ShellExecuteW(
-                null_mut(),
-                verb.as_ptr(),
-                t.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            );
+            ShellExecuteW(null_mut(), verb.as_ptr(), t.as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
     }
 
